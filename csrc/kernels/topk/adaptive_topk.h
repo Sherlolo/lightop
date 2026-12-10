@@ -473,6 +473,28 @@ struct LogicalTop256Row {
   }
 };
 
+template <int K, typename Row>
+__device__ void emit_pivot_ties(Row input, int n, uint32_t pivot,
+                                int greater, Shared<K>& s) {
+  const int tid = threadIdx.x;
+  // The pivot itself is the exact boundary, including large zero plateaus.
+  for (int i = tid; i < greater; i += Threads) s.selected[i] = s.ids[i];
+  if (tid == 0) { s.eq_used = 0; s.route = 2; }
+  __syncthreads();
+  for (int base = 0; base < n && s.eq_used < K-greater; base += Threads) {
+    const int i = base + tid;
+    const int match = i < n && key(input[i]) == pivot;
+    int pos = 0, total = 0;
+    Scan(s.temp.scan).ExclusiveSum(match, pos, total);
+    __syncthreads();
+    const int out = greater + s.eq_used + pos;
+    if (match && out < K) s.selected[out] = i;
+    __syncthreads();
+    if (tid == 0) s.eq_used += total;
+    __syncthreads();
+  }
+}
+
 } // namespace adaptive_topk_detail
 
 template <int K, bool PhysicalPages = false, bool SortSelected = false, bool SuppliedCandidates = false,
@@ -486,7 +508,9 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
             float* sorted_values = nullptr, float* next_thresholds = nullptr,
             const uint32_t* supplied_keys = nullptr, const int* supplied_ids = nullptr,
             const int* supplied_counts = nullptr, int64_t* logical_ids = nullptr,
-            bool order_logical_ids = false) {
+            bool order_logical_ids = false,
+            const uint32_t* supplied_pivots = nullptr,
+            const int* supplied_equal = nullptr) {
   using namespace adaptive_topk_detail;
   static_assert(K == 256 || K == 512 || K == 1024 || K == 2048);
   constexpr int Capacity = 2*K;
@@ -533,14 +557,20 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
     if constexpr (SuppliedCandidates) {
       static_assert(K == 2048 && !PhysicalPages && !SortSelected);
       const int count = supplied_counts[row];
-      if (n >= 32768 && count >= K && count <= Capacity) {
+      const bool pivot_is_boundary =
+          supplied_equal && count < K && count + supplied_equal[row] >= K;
+      if (n >= 32768 && (pivot_is_boundary || (count >= K && count <= Capacity))) {
         for (int i = tid; i < count; i += Threads) {
           s.keys[i] = supplied_keys[int64_t(row)*Capacity+i];
           s.ids[i] = supplied_ids[int64_t(row)*Capacity+i];
         }
         __syncthreads();
-        exact_select<true>(input, count, s);
-        if (tid == 0) { s.route = 3; s.count = count; }
+        if (pivot_is_boundary) {
+          emit_pivot_ties(input, n, supplied_pivots[row], count, s);
+        } else {
+          exact_select<true>(input, count, s);
+          if (tid == 0) { s.route = 3; s.count = count; }
+        }
         resolved = true;
       }
     }
@@ -582,22 +612,7 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
         __syncthreads();
         const int greater = s.count;
         if (greater <= K && greater + s.equal >= K) {
-          // The pivot itself is the exact boundary, including large zero plateaus.
-          for (int i = tid; i < greater; i += Threads) s.selected[i] = s.ids[i];
-          if (tid == 0) { s.eq_used = 0; s.route = 2; }
-          __syncthreads();
-          for (int base = 0; base < n && s.eq_used < K-greater; base += Threads) {
-            const int i = base + tid;
-            const int match = i < n && key(input[i]) == pivot;
-            int pos = 0, total = 0;
-            Scan(s.temp.scan).ExclusiveSum(match, pos, total);
-            __syncthreads();
-            const int out = greater + s.eq_used + pos;
-            if (match && out < K) s.selected[out] = i;
-            __syncthreads();
-            if (tid == 0) s.eq_used += total;
-            __syncthreads();
-          }
+          emit_pivot_ties(input, n, pivot, greater, s);
           resolved = true;
         } else if (greater >= K && greater <= Capacity) {
           if (tid == 0) s.route = 3;

@@ -451,3 +451,31 @@ def test_adaptive_top256_logical_ids(width, sort_indices):
         lengths.fill_(width + 1)
         graph.replay()
         assert torch.all(actual == -1)
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+def test_parallel_verify_paged_top2048_graph(rows):
+    width = 132112
+    lengths = torch.full((rows,), 131072, dtype=torch.int32, device="cuda")
+    cu = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
+    storage = torch.empty((rows, width + 48), dtype=torch.float32, device="cuda")
+    score = storage[:, :width]
+    pages = torch.arange(rows * width, dtype=torch.int32, device="cuda").view(rows, width)
+    torch.manual_seed(1208)
+    score.normal_()
+    call = lambda: fast_topk_transform_fused(
+        score, lengths, pages, cu, K, parallel_candidates=True
+    )
+    call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = call()
+    for n, tied in ((131072, False), (132096, True), (2047, True), (0, True)):
+        lengths.fill_(n)
+        score.normal_()
+        if tied:
+            score.copy_(score > 1.8)
+        graph.replay()
+        expected = reference(score.cpu(), lengths.cpu(), pages.cpu(), cu.cpu())
+        assert_unordered(output, expected)

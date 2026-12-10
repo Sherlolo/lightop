@@ -1024,42 +1024,56 @@ constexpr size_t kRadixSelect8BitSmemBytes =
 #endif
 
 #ifdef USE_ROCM
-__global__ __launch_bounds__(1024) void topk_compact_proposal(const float* dense,int width,const int* lengths,uint32_t* pivots,int* counts) {
+__global__ __launch_bounds__(1024) void topk_compact_proposal(const float* dense,int64_t stride,int width,const int* lengths,uint32_t* pivots,int* counts,int* equal_counts,int min_length,int max_length) {
   using namespace adaptive_topk_detail;
   __shared__ Shared<2048> s;
   const int row=blockIdx.x,tid=threadIdx.x,n=lengths[row];
-  if(tid==0){counts[row]=0;pivots[row]=UINT_MAX;}
-  if(n<32768 || n>width || n>131072)return;
+  if (tid == 0) {
+    counts[row] = 0;
+    pivots[row] = UINT_MAX;
+    if (equal_counts) equal_counts[row] = 0;
+  }
+  if(n<min_length || n>width || n>max_length)return;
   uint32_t sampled[SampleItems];
-  for(int j=0;j<SampleItems;++j){const int id=tid*SampleItems+j;sampled[j]=key(dense[int64_t(row)*width+int64_t(id)*n/Samples]);}
+  for(int j=0;j<SampleItems;++j){const int id=tid*SampleItems+j;sampled[j]=key(dense[int64_t(row)*stride+int64_t(id)*n/Samples]);}
   const int proposed=int((int64_t(3072)*Samples+n-1)/n);
   const int rank=proposed < 1 ? 1 : (proposed > Samples ? Samples : proposed);
   sample_select(sampled,rank,s);
   if(tid==0)pivots[row]=s.pivot;
 }
-__global__ __launch_bounds__(256) void topk_parallel_compact(const float* dense,int width,const int* lengths,const uint32_t* pivots,uint32_t* keys,int* ids,int* counts) {
+__global__ __launch_bounds__(256) void topk_parallel_compact(const float* dense,int64_t stride,int width,const int* lengths,const uint32_t* pivots,uint32_t* keys,int* ids,int* counts,int* equal_counts,int min_length,int max_length) {
   using namespace adaptive_topk_detail;
   using LocalScan=hipcub::BlockScan<int,256>;
   __shared__ LocalScan::TempStorage temporary;
+  using EqualReduce = hipcub::BlockReduce<int, 256>;
+  __shared__ EqualReduce::TempStorage equal_temporary;
   __shared__ int global_offset;
   const int row=blockIdx.y,part=blockIdx.x,tid=threadIdx.x,n=lengths[row];
-  if(n<32768 || n>width || n>131072)return;
-  const int segment=((n+16*256-1)/(16*256))*256;
+  if(n<min_length || n>width || n>max_length)return;
+  const int parts = gridDim.x;
+  const int segment = ((n + parts * 256 - 1) / (parts * 256)) * 256;
   const int start=part*segment,end=n < start+segment ? n : start+segment;
+  if (start >= end) return;
   const uint32_t pivot=pivots[row];
   uint32_t values[32],keep_bits=0;
-  int count=0;
+  int count=0, equal=0;
   #pragma unroll
   for(int i=0;i<32;++i) {
     const int at=start+i*256+tid;
-    values[i]=at<end?key(dense[int64_t(row)*width+at]):0;
+    values[i]=at<end?key(dense[int64_t(row)*stride+at]):0;
     const bool keep=at<end && values[i]>pivot;
     keep_bits|=uint32_t(keep)<<i;count+=keep;
+    equal += at < end && values[i] == pivot;
+  }
+  if (equal_counts) {
+    const int equal_total = EqualReduce(equal_temporary).Sum(equal);
+    if (tid == 0 && equal_total) atomicAdd(equal_counts + row, equal_total);
   }
   int prefix=0,total=0;
   LocalScan(temporary).ExclusiveSum(count,prefix,total);
   __syncthreads();
-  if(tid==0)global_offset=atomicAdd(counts+row,total);
+  if (tid == 0 && total) global_offset = atomicAdd(counts + row, total);
+  if (!total) return;
   __syncthreads();
   int out=global_offset+prefix;
   #pragma unroll
@@ -1281,24 +1295,32 @@ void launch_adaptive_topk(
       return;
     }
     if (parallel_candidates) {
-      auto keys = at::empty({18, 4096}, score.options().dtype(at::kInt));
+      const int rows = score.size(0);
+      const bool legacy = rows == 18;
+      const int parts = legacy ? 16 : 32;
+      const int min_length = legacy ? 32768 : 126976;
+      const int max_length = legacy ? 131072 : 262144;
+      auto keys = at::empty({rows, 4096}, score.options().dtype(at::kInt));
       auto ids = at::empty_like(keys);
-      auto pivots = at::empty({18}, score.options().dtype(at::kInt));
+      auto pivots = at::empty({rows}, score.options().dtype(at::kInt));
       auto counts = at::empty_like(pivots);
+      auto equal = legacy ? at::Tensor() : at::empty_like(pivots);
+      auto* equal_ptr = equal.defined() ? equal.data_ptr<int32_t>() : nullptr;
       auto* key_ptr = reinterpret_cast<uint32_t*>(keys.data_ptr<int32_t>());
       auto* pivot_ptr = reinterpret_cast<uint32_t*>(pivots.data_ptr<int32_t>());
-      topk_compact_proposal<<<18, 1024, 0, stream>>>(
-          score.data_ptr<float>(), score.size(1), lengths.data_ptr<int32_t>(),
-          pivot_ptr, counts.data_ptr<int32_t>());
-      topk_parallel_compact<<<dim3(16, 18), 256, 0, stream>>>(
-          score.data_ptr<float>(), score.size(1), lengths.data_ptr<int32_t>(),
-          pivot_ptr, key_ptr, ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>());
-      adaptive_topk_kernel<2048, false, false, true><<<18, 1024, 0, stream>>>(
+      topk_compact_proposal<<<rows, 1024, 0, stream>>>(
+          score.data_ptr<float>(), score.stride(0), score.size(1), lengths.data_ptr<int32_t>(),
+          pivot_ptr, counts.data_ptr<int32_t>(), equal_ptr, min_length, max_length);
+      topk_parallel_compact<<<dim3(parts, rows), 256, 0, stream>>>(
+          score.data_ptr<float>(), score.stride(0), score.size(1), lengths.data_ptr<int32_t>(),
+          pivot_ptr, key_ptr, ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), equal_ptr, min_length, max_length);
+      adaptive_topk_kernel<2048, false, false, true><<<rows, 1024, 0, stream>>>(
           score.data_ptr<float>(), score.stride(0), score.size(1),
           lengths.data_ptr<int32_t>(), nullptr, pages->data_ptr<int32_t>(),
-          pages->stride(0), pages->size(1), cu->data_ptr<int32_t>(), 18,
-          nullptr, output.data_ptr<int32_t>(), nullptr, false, 0, nullptr,
-          nullptr, nullptr, key_ptr, ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>());
+          pages->stride(0), pages->size(1), cu->data_ptr<int32_t>(), pages->size(0),
+          nullptr, output.data_ptr<int32_t>(), nullptr, !legacy, 0, nullptr,
+          nullptr, nullptr, key_ptr, ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>(),
+          nullptr, false, pivot_ptr, equal_ptr);
       const auto error = cudaGetLastError();
       TORCH_CHECK(error == cudaSuccess, "Compact TopK failed: ", ::cudaGetErrorString(error));
       return;
@@ -2776,12 +2798,18 @@ void fast_topk_transform_interface(
 
   if (use_adaptive_topk()) {
     TORCH_CHECK(topK == 2048, "Adaptive paged TopK requires K=2048");
-    const bool compact = parallel_candidates && !row_starts_opt.has_value() &&
+    const bool legacy_compact = parallel_candidates && !row_starts_opt.has_value() &&
         score.is_contiguous() && B == 18 && score.size(1) <= 262272 &&
         lengths.is_contiguous() && lengths.numel() == 18 &&
         src_page_table.is_contiguous() && src_page_table.size(0) == 18 &&
         src_page_table.size(1) > 0 && src_page_table.size(1) <= score.size(1) &&
         cu_seqlens_q.numel() == 19;
+    const bool verify_compact = parallel_candidates && !row_starts_opt.has_value() &&
+        B >= 8 && B <= 32 && B % 8 == 0 &&
+        (prefill_bs == B || prefill_bs == B / 8) &&
+        score.size(1) >= 126976 && score.size(1) <= 262272 &&
+        lengths.is_contiguous() && src_page_table.size(1) > 0;
+    const bool compact = legacy_compact || verify_compact;
     const bool long_compact = (long_parallel_candidates || parallel_candidates) && !row_starts_opt.has_value() &&
         score.is_contiguous() && B == 18 && score.size(1) > 262272 &&
         score.size(1) <= 1052672 && lengths.is_contiguous() && lengths.numel() == 18 &&
