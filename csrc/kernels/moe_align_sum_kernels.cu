@@ -93,8 +93,8 @@ __global__ void moe_align_block_size_kernel_opt_fused_small_size(
   // Padding 
   if (threadIdx.x < num_experts) {
     int expert_count = shared_counts[threadIdx.x];
-    // (a + b - 1) & ~(b - 1)
-    shared_counts[threadIdx.x] = (expert_count + block_size - 1) & ~(block_size - 1);
+    // Block sizes such as 48 require rounding to a general multiple.
+    shared_counts[threadIdx.x] = CEILDIV(expert_count, block_size) * block_size;
   }
   
   __syncthreads(); 

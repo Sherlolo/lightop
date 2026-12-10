@@ -18,6 +18,7 @@ from .mega_gate import bf16_mega_gate_hcu
 
 topk_ids_postprocess = op.topk_ids_postprocess
 topk_softmax = op.topk_softmax
+MOE_ALIGN_SUPPORTS_SMALL_BLOCK48 = True
 
 
 def moe_align_block_size_out(

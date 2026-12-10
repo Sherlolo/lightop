@@ -8,6 +8,7 @@
 #include <torch/all.h>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 #include <hip/hip_bf16.h>
 
@@ -714,7 +715,7 @@ __global__ void moe_fused_gate_kernel_gourp1(
 // four lanes for this shape, while its per-lane scratch space only holds eight
 // values.  Use a full wave instead: each lane owns 14 contiguous experts.
 template <typename T, typename T_bias, int WARPS_PER_BLOCK>
-__global__ void moe_fused_gate_kernel_k3_896_group1_top16(
+__global__ void moe_fused_gate_kernel_k3_896_group1_top16_wave(
     const void* input,
     const void* bias,
     float* output_ptr,
@@ -805,6 +806,120 @@ __global__ void moe_fused_gate_kernel_k3_896_group1_top16(
     const int64_t out_idx = row * TOPK + lane;
     output_ptr[out_idx] = selected_weight / selected_weight_sum * scale;
     indices_ptr[out_idx] = selected_expert;
+  }
+}
+
+using K3SelectionKey = unsigned long long;
+
+__device__ __forceinline__ K3SelectionKey k3_sort_wave(
+    K3SelectionKey key, int lane) {
+  #pragma unroll
+  for (int size = 2; size <= WARP_SIZE; size *= 2) {
+    #pragma unroll
+    for (int stride = size / 2; stride > 0; stride >>= 1) {
+      const K3SelectionKey other = VLLM_SHFL_XOR_SYNC(key, stride);
+      const bool keep_larger = ((lane & size) == 0) == ((lane & stride) == 0);
+      key = (key > other) == keep_larger ? key : other;
+    }
+  }
+  return key;
+}
+
+// Load alternating lists in reverse order so each adjacent pair is bitonic.
+// Merge the first pair descending and the second pair ascending, then merge
+// both halves descending. The result's first 16 lanes carry the winners.
+__device__ __forceinline__ K3SelectionKey k3_merge_wave_top16(
+    const K3SelectionKey* top, int lane) {
+  constexpr int TOPK = 16;
+  const int source = (lane & TOPK) ? (lane ^ (TOPK - 1)) : lane;
+  K3SelectionKey key = top[source];
+  #pragma unroll
+  for (int stride = TOPK; stride > 0; stride >>= 1) {
+    const K3SelectionKey other = VLLM_SHFL_XOR_SYNC(key, stride);
+    const bool keep_larger = ((lane & (2 * TOPK)) == 0) == ((lane & stride) == 0);
+    key = (key > other) == keep_larger ? key : other;
+  }
+  #pragma unroll
+  for (int stride = WARP_SIZE / 2; stride > 0; stride >>= 1) {
+    const K3SelectionKey other = VLLM_SHFL_XOR_SYNC(key, stride);
+    const bool keep_larger = (lane & stride) == 0;
+    key = (key > other) == keep_larger ? key : other;
+  }
+  return key;
+}
+
+// One CTA ranks one token. Sort within each wave, merge four adjacent waves
+// in parallel, then merge the four remaining top-16 lists.
+constexpr int K3_GATE_WAVES = 16;
+
+template <typename T, typename T_bias>
+__global__ void moe_fused_gate_kernel_k3_896_group1_top16(
+    const void* input,
+    const void* bias,
+    float* output_ptr,
+    int32_t* indices_ptr,
+    float routed_scaling_factor,
+    bool apply_routed_scaling_factor_on_output) {
+  constexpr int NUM_EXPERTS = 896;
+  constexpr int TOPK = 16;
+  constexpr int MERGE_GROUPS = K3_GATE_WAVES / 4;
+  constexpr int EXPERT_MASK = 1023;
+
+  __shared__ K3SelectionKey wave_top[K3_GATE_WAVES * TOPK];
+  __shared__ K3SelectionKey group_top[MERGE_GROUPS * TOPK];
+  const int expert = threadIdx.x;
+  const int wave = expert / WARP_SIZE;
+  const int lane = expert % WARP_SIZE;
+  const int64_t row = blockIdx.x;
+  const auto* row_input = reinterpret_cast<const T*>(input) + row * NUM_EXPERTS;
+  const auto* bias_ptr = reinterpret_cast<const T_bias*>(bias);
+
+  K3SelectionKey key = 0;
+  if (expert < NUM_EXPERTS) {
+    const float probability =
+        1.0f / (1.0f + exp_func(-static_cast<float>(row_input[expert])));
+    const float score = probability + static_cast<float>(bias_ptr[expert]);
+    // Order the FP32 score bits as integers, with zero reserved for padding.
+    // Canonicalize NaN and signed zero as in the Triton router, and append the
+    // inverse expert ID so equal scores select the lower ID.
+    const float rank_score = ::isnan(score) ? -1.0e30f : score;
+    const uint32_t bits = __float_as_uint(rank_score == 0.0f ? 0.0f : rank_score);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    key = (static_cast<K3SelectionKey>(ordered) << 10) | (EXPERT_MASK - expert);
+  }
+  key = k3_sort_wave(key, lane);
+  if (lane < TOPK) {
+    wave_top[wave * TOPK + lane] = key;
+  }
+  __syncthreads();
+
+  if (wave < MERGE_GROUPS) {
+    key = k3_merge_wave_top16(wave_top + wave * WARP_SIZE, lane);
+    if (lane < TOPK) {
+      group_top[wave * TOPK + lane] = key;
+    }
+  }
+  __syncthreads();
+
+  if (wave == 0) {
+    key = k3_merge_wave_top16(group_top, lane);
+    if (lane < TOPK) {
+      const int winner = EXPERT_MASK - static_cast<int>(key & EXPERT_MASK);
+      const float weight =
+          1.0f / (1.0f + exp_func(-static_cast<float>(row_input[winner])));
+      float weight_sum = weight;
+      #pragma unroll
+      for (int stride = TOPK / 2; stride > 0; stride >>= 1) {
+        weight_sum += VLLM_SHFL_XOR_SYNC_WIDTH(weight_sum, stride, TOPK);
+      }
+      const float norm = weight_sum > 0.0f ? weight_sum : 1.0f;
+      const float scale = apply_routed_scaling_factor_on_output
+          ? routed_scaling_factor
+          : 1.0f;
+      const int64_t out_idx = row * TOPK + lane;
+      output_ptr[out_idx] = weight / norm * scale;
+      indices_ptr[out_idx] = winner;
+    }
   }
 }
 
@@ -1312,19 +1427,24 @@ __global__ void moe_fused_gate_kernel(
 
 #define LAUNCH_MOE_GATE_K3_896_GROUP1_TOP16(T, T_bias) \
  do { \
-   constexpr int WARPS_PER_BLOCK_K3 = 4; \
-   const dim3 block_dim_k3(WARP_SIZE * WARPS_PER_BLOCK_K3); \
-   const int64_t num_blocks_k3 = \
-       (num_rows + WARPS_PER_BLOCK_K3 - 1) / WARPS_PER_BLOCK_K3; \
-   moe_fused_gate_kernel_k3_896_group1_top16< \
-       T, T_bias, WARPS_PER_BLOCK_K3><<<num_blocks_k3, block_dim_k3, 0, stream>>>( \
-       input.data_ptr(), \
-       bias.data_ptr(), \
-       output.data_ptr<float>(), \
-       indices.data_ptr<int32_t>(), \
-       num_rows, \
-       static_cast<float>(routed_scaling_factor), \
-       apply_routed_scaling_factor_on_output); \
+   if (use_parallel_k3) { \
+     const dim3 block_dim_k3(WARP_SIZE * K3_GATE_WAVES); \
+     moe_fused_gate_kernel_k3_896_group1_top16<T, T_bias> \
+         <<<num_rows, block_dim_k3, 0, stream>>>( \
+         input.data_ptr(), bias.data_ptr(), output.data_ptr<float>(), \
+         indices.data_ptr<int32_t>(), static_cast<float>(routed_scaling_factor), \
+         apply_routed_scaling_factor_on_output); \
+   } else { \
+     constexpr int WARPS_PER_BLOCK_K3 = 4; \
+     const dim3 block_dim_k3(WARP_SIZE * WARPS_PER_BLOCK_K3); \
+     const int64_t num_blocks_k3 = \
+         (num_rows + WARPS_PER_BLOCK_K3 - 1) / WARPS_PER_BLOCK_K3; \
+     moe_fused_gate_kernel_k3_896_group1_top16_wave<T, T_bias, WARPS_PER_BLOCK_K3> \
+         <<<num_blocks_k3, block_dim_k3, 0, stream>>>( \
+         input.data_ptr(), bias.data_ptr(), output.data_ptr<float>(), \
+         indices.data_ptr<int32_t>(), num_rows, static_cast<float>(routed_scaling_factor), \
+         apply_routed_scaling_factor_on_output); \
+   } \
    dispatched = true; \
  } while (0)
 
@@ -1497,9 +1617,13 @@ std::vector<torch::Tensor> moe_fused_gate(
  }
 
  // Kimi-K3: one group containing all 896 routed experts.  Its group-level
- // top-k is a no-op, so dispatch directly to the one-wave top-16 kernel.
+ // top-k is a no-op. Use the CTA implementation on the tuned architecture.
  if (num_experts == 896 && num_expert_group == 1 && topk_group == 1 &&
      topk == 16 && n_share_experts_fusion == 0) {
+   const auto* props = at::cuda::getDeviceProperties(input.get_device());
+   const bool use_parallel_k3 = props->warpSize == WARP_SIZE &&
+       props->maxThreadsPerBlock >= WARP_SIZE * K3_GATE_WAVES &&
+       std::strncmp(props->gcnArchName, "gfx938", 6) == 0;
    if (input.scalar_type() == at::kBFloat16) {
      if (bias.scalar_type() == at::kFloat) {
        LAUNCH_MOE_GATE_K3_896_GROUP1_TOP16(__nv_bfloat16, float);

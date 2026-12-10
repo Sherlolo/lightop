@@ -20,6 +20,7 @@ from ..dsv4_prefill import (
     dsv41_rope_fake_quant_store,
 )
 from .fused_infer_attention import fused_infer_attention
+from .kimi_attn_residual import kimi_attn_residual_out, supports_kimi_attn_residual
 from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
                   supports_mhc_repeat_cp_sglang)
 from .mqa import (
@@ -99,6 +100,8 @@ from .rope import (
 
 __all__ = [
     "fused_infer_attention",
+    "kimi_attn_residual_out",
+    "supports_kimi_attn_residual",
     "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",
     "sparse_paged_mqa_logits",

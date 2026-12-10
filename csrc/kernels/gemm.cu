@@ -3,6 +3,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <cstring>
 #include "../include/reduce.h"
 #include "../include/moe_gate_utils.cuh"
 namespace at {
@@ -18,8 +19,8 @@ inline __device__ void v_dot2_f32_f16(float& a, const half2_t &  b,const half2_t
 }
 
 //假设a矩阵很小，不用过lds,反复读取global不影响性能
-// Each block computes a 16x16 output tile, with FP32 split-K accumulation.
-template <typename scalar_t, typename output_t, int NUM_WARPS=4>
+// Each block computes M_TILES consecutive 16x16 output tiles.
+template <typename scalar_t, typename output_t, int NUM_WARPS=4, int M_TILES=1>
 __global__ void gemm_nt_fp16(const scalar_t *a, const scalar_t *b, output_t *d,
                             int m, int n, int k)
 {
@@ -27,41 +28,75 @@ __global__ void gemm_nt_fp16(const scalar_t *a, const scalar_t *b, output_t *d,
     const int lane = threadIdx.x % C10_WARP_SIZE;
     const int row = lane % 16;
     const int col_group = lane / 16;
-    const int a_row = blockIdx.y * 16 + row;
+    const int a_row = blockIdx.y * (16 * M_TILES) + row;
     const int b_row = blockIdx.x * 16 + row;
     constexpr bool is_half = std::is_same<scalar_t, at::Half>::value;
-    float4_t acc = {0,0,0,0};
+    float4_t acc[M_TILES] = {};
     for (int base = warp_idx * 32; base < k; base += 32 * NUM_WARPS) {
-        half4x2 av = {}, bv = {};
+        half4x2 bv = {};
         const int offset = base + col_group * 8;
-        if (a_row < m) av = *reinterpret_cast<const half4x2*>(a + a_row*k + offset);
         if (b_row < n) bv = *reinterpret_cast<const half4x2*>(b + b_row*k + offset);
-        builtin_amdgcn_mmac<is_half>(av.data[0], bv.data[0], acc);
-        builtin_amdgcn_mmac<is_half>(av.data[1], bv.data[1], acc);
+        #pragma unroll
+        for (int tile = 0; tile < M_TILES; ++tile) {
+            const int input_row = a_row + tile * 16;
+            half4x2 av = {};
+            if (input_row < m)
+                av = *reinterpret_cast<const half4x2*>(a + input_row*k + offset);
+            builtin_amdgcn_mmac<is_half>(av.data[0], bv.data[0], acc[tile]);
+            builtin_amdgcn_mmac<is_half>(av.data[1], bv.data[1], acc[tile]);
+        }
     }
-    __shared__ float4_t partial[NUM_WARPS/2 * 64];
+    __shared__ float4_t partial[M_TILES][NUM_WARPS/2 * 64];
     // All lanes participate in barriers, including the last partial M tile.
     for (int active = NUM_WARPS; active > 1; active /= 2) {
         int half = active / 2;
-        if (warp_idx >= half && warp_idx < active)
-            partial[(warp_idx-half)*64 + lane] = acc;
+        if (warp_idx >= half && warp_idx < active) {
+            #pragma unroll
+            for (int tile = 0; tile < M_TILES; ++tile)
+                partial[tile][(warp_idx-half)*64 + lane] = acc[tile];
+        }
         __syncthreads();
         if (warp_idx < half) {
-            float4_t other = partial[warp_idx*64 + lane];
-            for (int j=0; j<4; ++j) acc[j] += other[j];
+            #pragma unroll
+            for (int tile = 0; tile < M_TILES; ++tile) {
+                const float4_t other = partial[tile][warp_idx*64 + lane];
+                for (int j=0; j<4; ++j) acc[tile][j] += other[j];
+            }
         }
         __syncthreads();
     }
-    if (warp_idx == 0 && a_row < m) {
-        for (int j=0; j<4; ++j) {
-            int col = blockIdx.x*16 + col_group + j*4;
-            if (col < n) d[a_row*n + col] = static_cast<output_t>(acc[j]);
+    if (warp_idx == 0) {
+        #pragma unroll
+        for (int tile = 0; tile < M_TILES; ++tile) {
+            const int output_row = a_row + tile * 16;
+            if (output_row < m) {
+                for (int j=0; j<4; ++j) {
+                    const int col = blockIdx.x*16 + col_group + j*4;
+                    if (col < n) d[output_row*n + col] = static_cast<output_t>(acc[tile][j]);
+                }
+            }
         }
     }
 }
 
+template <typename scalar_t, typename output_t>
+void launch_gemm_nt(const Tensor& x, const Tensor& weight, Tensor& output,
+                    int m, int n, int k, bool pair_m_tiles, cudaStream_t stream) {
+    if constexpr (std::is_same<scalar_t, at::BFloat16>::value) {
+        if (pair_m_tiles) {
+            const dim3 grid((n+15)/16, (m+31)/32);
+            gemm_nt_fp16<scalar_t,output_t,4,2><<<grid,4*C10_WARP_SIZE,0,stream>>>(
+                x.data_ptr<scalar_t>(),weight.data_ptr<scalar_t>(),output.data_ptr<output_t>(),m,n,k);
+            return;
+        }
+    }
+    const dim3 grid((n+15)/16, (m+15)/16);
+    gemm_nt_fp16<scalar_t,output_t><<<grid,4*C10_WARP_SIZE,0,stream>>>(
+        x.data_ptr<scalar_t>(),weight.data_ptr<scalar_t>(),output.data_ptr<output_t>(),m,n,k);
+}
+
 Tensor gemm_opt(const Tensor& x, const Tensor& weight,
-                c10::optional<at::ScalarType> out_dtype) {
+                c10::optional<at::ScalarType> out_dtype, bool reuse_weight) {
     TORCH_CHECK(x.dim()==2 && weight.dim()==2, "gemm expects 2D inputs");
     TORCH_CHECK(x.is_cuda() && weight.device()==x.device(), "gemm inputs must be on the same GPU");
     TORCH_CHECK(x.is_contiguous(), "gemm input must be contiguous");
@@ -81,14 +116,18 @@ Tensor gemm_opt(const Tensor& x, const Tensor& weight,
     Tensor ret=at::empty({m,n},x.options().dtype(dtype));
     if (m==0 || n==0) return ret;
     auto stream=at::cuda::getCurrentCUDAStream();
-    dim3 grid((n+15)/16, (m+15)/16);
+    bool pair_m_tiles = false;
+    #ifdef USE_ROCM
+    pair_m_tiles = reuse_weight && x.scalar_type()==at::kBFloat16 && m>16 && m<=64 &&
+        reinterpret_cast<uintptr_t>(x.data_ptr()) % alignof(half4x2) == 0 &&
+        reinterpret_cast<uintptr_t>(weight.data_ptr()) % alignof(half4x2) == 0 &&
+        std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName, "gfx938", 6) == 0;
+    #endif
     AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "gemm_opt", [&] {
         if (dtype==at::kFloat)
-            gemm_nt_fp16<scalar_t,float><<<grid,4*C10_WARP_SIZE,0,stream>>>(
-                x.data_ptr<scalar_t>(),weight.data_ptr<scalar_t>(),ret.data_ptr<float>(),m,n,k);
+            launch_gemm_nt<scalar_t,float>(x,weight,ret,m,n,k,pair_m_tiles,stream);
         else
-            gemm_nt_fp16<scalar_t,scalar_t><<<grid,4*C10_WARP_SIZE,0,stream>>>(
-                x.data_ptr<scalar_t>(),weight.data_ptr<scalar_t>(),ret.data_ptr<scalar_t>(),m,n,k);
+            launch_gemm_nt<scalar_t,scalar_t>(x,weight,ret,m,n,k,pair_m_tiles,stream);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return ret;

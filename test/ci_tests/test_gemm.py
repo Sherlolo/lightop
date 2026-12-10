@@ -7,6 +7,7 @@ Run both suites and save GPU timings to CSV: python -m pytest -v test/ci_tests/t
 Run only GPU timings: python -m pytest -v test/ci_tests/test_gemm.py -k gpu_timing
 Run both correctness suites and timing: python test/ci_tests/test_gemm.py --benchmark
 Run only W4A16: python test/ci_tests/test_gemm.py --op w4a16 --benchmark
+Sweep Kimi K3.1 KDA decode shapes: python test/ci_tests/test_gemm.py --op decode --m-range 1:64
 Select the GPU with HIP_VISIBLE_DEVICES before starting Python.
 CSV defaults to test-results/gemm_gpu_timing_<timestamp>.csv in the repository.
 Set GEMM_CSV_PATH to override the CSV destination (pytest and standalone).
@@ -14,6 +15,7 @@ Set GEMM_CSV_PATH to override the CSV destination (pytest and standalone).
 
 import argparse
 import csv
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +23,7 @@ import statistics
 
 import pytest
 import torch
+import lightop
 from lightop import gemm_ops
 from lightop.quant import w4tow16
 
@@ -161,6 +164,36 @@ def test_gemm_graph_replay(shape):
         torch.testing.assert_close(output, _reference(a, weight), atol=2e-4, rtol=2e-5)
 
 
+@pytest.mark.parametrize("shape", [(12, 19, 96), (17, 19, 96), (32, 256, 1536),
+                                   (33, 37, 96), (64, 256, 1536), (65, 19, 96)])
+def test_gemm_reuse_weight(shape):
+    a, weight = _inputs(shape, torch.bfloat16)
+    reference = _reference(a, weight)
+    original = gemm_ops.gemm(a, weight, out_dtype=torch.float32)
+    reuse = gemm_ops.gemm(a, weight.t(), out_dtype=torch.float32, reuse_weight=True)
+
+    assert reuse.shape == reference.shape and reuse.device == a.device
+    torch.testing.assert_close(reuse, reference, atol=2e-4, rtol=2e-5)
+    torch.testing.assert_close(reuse, original, atol=0, rtol=0)
+    torch.testing.assert_close(gemm_ops.gemm(a, weight, reuse_weight=True),
+                               original.to(torch.bfloat16), atol=0, rtol=0)
+
+
+def test_gemm_reuse_weight_graph_replay():
+    a, weight = _inputs((24, 191, 512), torch.bfloat16)
+    gemm_ops.gemm(a, weight, reuse_weight=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = gemm_ops.gemm(a, weight, reuse_weight=True)
+
+    a.normal_()
+    weight.normal_()
+    graph.replay()
+    original = gemm_ops.gemm(a, weight)
+    torch.testing.assert_close(output, original, atol=0, rtol=0)
+
+
 def test_gemm_invalid_arguments():
     a, weight = _inputs((3, 19, 32), torch.bfloat16)
     with pytest.raises(RuntimeError, match="out_dtype"):
@@ -265,17 +298,102 @@ def benchmark_w4a16(repeat):
     return rows
 
 
+def _measure_decode_gemms(operations, weights, repeat, rounds=5):
+    graphs = {}
+    for name, operation in operations.items():
+        for weight in weights:
+            operation(weight)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(repeat):
+                for weight in weights:
+                    operation(weight)
+        graphs[name] = graph
+
+    timings = {name: [] for name in graphs}
+    for round_index in range(rounds):
+        names = tuple(graphs)
+        rotation = round_index % len(names)
+        for name in names[rotation:] + names[:rotation]:
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            graphs[name].replay()
+            end.record()
+            end.synchronize()
+            timings[name].append(start.elapsed_time(end) * 1000 / (repeat * len(weights)))
+    return timings
+
+
+def benchmark_decode_gemm(m_range, repeat, weight_count, baseline_only=False):
+    """Compare the current Torch route, native GEMM and paired row tiles."""
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = device.gcnArchName.split(":", 1)[0]
+    if arch != "gfx938":
+        raise RuntimeError(f"Kimi decode GEMM sweep requires gfx938, found {arch}")
+    print(json.dumps({"arch": arch, "cu_count": device.multi_processor_count,
+                      "torch": torch.__version__, "hip": torch.version.hip,
+                      "lightop": lightop.__file__, "native": lightop.op.__file__,
+                      "repeat": repeat, "weight_count": weight_count,
+                      "baseline_only": baseline_only}), flush=True)
+    torch.manual_seed(42)
+    # TP8 KDA shapes from the Kimi K3.1 target graph capture (rank 0).
+    for layer, n, k in (("fused_qkvg_proj", 6144, 7168), ("kda_o_proj", 7168, 1536)):
+        weights = [torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+                   for _ in range(weight_count)]
+        for m in m_range:
+            a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            operations = {"torch": lambda weight: torch.mm(a, weight.t()),
+                          "lightop": lambda weight: gemm_ops.gemm(a, weight)}
+            try_reuse_weight = not baseline_only and m > 16
+            if try_reuse_weight:
+                operations["lightop_reuse_weight"] = (
+                    lambda weight: gemm_ops.gemm(a, weight, reuse_weight=True)
+                )
+            for weight in weights:
+                expected = operations["torch"](weight)
+                original = operations["lightop"](weight)
+                torch.testing.assert_close(original, expected, atol=0.125, rtol=0.008)
+                if try_reuse_weight:
+                    torch.testing.assert_close(operations["lightop_reuse_weight"](weight),
+                                               original, atol=0, rtol=0)
+
+            timings = _measure_decode_gemms(operations, weights, repeat)
+            latency = {name: statistics.median(samples) for name, samples in timings.items()}
+            effective_bytes = a.element_size() * (m * k + n * k + m * n)
+            print(json.dumps({"layer": layer, "m": m, "n": n, "k": k,
+                              "median_us": latency, "samples_us": timings,
+                              "effective_gb_s": {name: effective_bytes / (us * 1000)
+                                                 for name, us in latency.items()}}), flush=True)
+        del weights
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="LightOp GEMM and W4A16 correctness and performance")
-    parser.add_argument("--op", choices=("all", "gemm", "w4a16"), default="all",
+    parser.add_argument("--op", choices=("all", "gemm", "w4a16", "decode"), default="all",
                         help="Run both operators by default; optionally select one")
     parser.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
                         help="Measure selected operators by default; --no-benchmark disables timing")
     parser.add_argument("--repeat", type=int, default=30, help="GEMMs per benchmark graph")
+    parser.add_argument("--m-range", default="1:64", help="Inclusive decode M range, e.g. 8:12")
+    parser.add_argument("--weight-count", type=int, default=1,
+                        help="Independent weights cycled in a decode graph")
+    parser.add_argument("--baseline-only", action="store_true",
+                        help="Measure Torch and the original schedule with an older LightOp build")
     args = parser.parse_args()
     timing_rows = []
     if args.repeat <= 0:
         parser.error("--repeat must be positive")
+    if args.op == "decode":
+        try:
+            first, last = map(int, args.m_range.split(":"))
+        except ValueError:
+            parser.error("--m-range must have the form first:last")
+        if not 1 <= first <= last <= 64 or args.weight_count < 1:
+            parser.error("decode requires 1 <= first <= last <= 64 and a positive weight count")
+        if args.benchmark:
+            benchmark_decode_gemm(range(first, last + 1), args.repeat,
+                                  args.weight_count, args.baseline_only)
     if args.op in ("all", "gemm"):
         for dtype, shape in GEMM_CASES:
             test_gemm_out_dtype(dtype, shape)

@@ -24,6 +24,12 @@ from .grouped import (
     m_grouped_w8a8_gemm_nt_masked,
     m_grouped_w8a8_gemm_nt_nopad_contig_asm,
 )
+from .kimi_qkvg import (
+    kimi_kda_output_decode,
+    kimi_kda_output_decode_pack_weight,
+    kimi_qkvg_decode,
+    kimi_qkvg_decode_pack_weight,
+)
 from .quantized import (
     awq_gemm_marlin_weight_repack,
     awq_marlin_repack,
@@ -45,6 +51,8 @@ _NATIVE_APIS = {
     "hipblaslt_w8a8_channelwise_gemm",
     "hipblaslt_w8a8_channelwise_gemm_kme",
     "hipblaslt_w8a8_gemm",
+    "kimi_kda_output_decode",
+    "kimi_kda_output_decode_pack_weight",
     "rocblas_scaled_mm_nn",
     "triton_int8_gemm_helper",
     "triton_scaled_mm",
@@ -83,6 +91,8 @@ __all__ = [
     "hipblaslt_w8a8_channelwise_gemm",
     "hipblaslt_w8a8_channelwise_gemm_kme",
     "hipblaslt_w8a8_gemm",
+    "kimi_qkvg_decode",
+    "kimi_qkvg_decode_pack_weight",
     "m_grouped_bf16_gemm_nt_masked",
     "m_grouped_fp8_gemm_nt_masked",
     "m_grouped_w16a16_gemm_nt_contig_asm",

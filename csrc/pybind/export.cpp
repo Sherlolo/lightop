@@ -332,6 +332,16 @@ Tensor rmsnorm_forward_autograd(const Tensor& x,const Tensor& weight,double eps,
 std::tuple<Tensor,Tensor>rmsnorm_forward(const Tensor& self,const Tensor& weight,c10::optional<Tensor>& output_inplace,double eps,bool training);
 std::tuple<Tensor,Tensor>rmsnorm_backward(const Tensor& grad, const Tensor& X,const Tensor& rstd,const Tensor& gamma);
 void fused_rms_norm_contiguous(torch::Tensor& out, torch::Tensor& input, torch::Tensor& weight, double epsilon);
+bool supports_kimi_attn_residual(
+    const Tensor& prefix, const Tensor& bank, const Tensor& score_weight,
+    const c10::optional<Tensor>& output_weight, const Tensor& out, int64_t nvb,
+    double score_eps, double out_eps, const c10::optional<Tensor>& addend,
+    const c10::optional<Tensor>& prefix_out, bool write_prefix);
+void kimi_attn_residual_out(
+    const Tensor& prefix, const Tensor& bank, const Tensor& score_weight,
+    const c10::optional<Tensor>& output_weight, const Tensor& out, int64_t nvb,
+    double score_eps, double out_eps, const c10::optional<Tensor>& addend,
+    const c10::optional<Tensor>& prefix_out, bool write_prefix);
 void fused_rms_norm_rope_contiguous(torch::Tensor& positions, torch::Tensor& q_pe, torch::Tensor& k_pe, torch::Tensor& kv_c, torch::Tensor& kv_c_normed,torch::Tensor& weight, torch::Tensor& cos_sin_cache, torch::Tensor& slot_mapping, torch::Tensor& kv_cache, std::string& kv_cache_dtype_str, float kv_cache_scale, bool is_neox_style, float epsilon, double limit, bool flashmla_fp8_layout, float kv_quant_epsilon, const c10::optional<torch::Tensor>& kv_smooth_scale);
 void fused_rms_norm_rope_contiguous_q_cat(torch::Tensor& positions, torch::Tensor& q_pe, torch::Tensor& k_pe, torch::Tensor& kv_c, torch::Tensor& kv_c_normed, torch::Tensor& weight, torch::Tensor& cos_sin_cache, torch::Tensor& slot_mapping, torch::Tensor& kv_cache, torch::Tensor& q_nope, torch::Tensor& q_cat, std::string& kv_cache_dtype_str, float kv_cache_scale, bool is_neox_style, float epsilon, double limit, bool flashmla_fp8_layout, float kv_quant_epsilon, const c10::optional<torch::Tensor>& kv_smooth_scale);
 void fuse_rmsnorm_rope_quant_qkv(torch::Tensor& positions, torch::Tensor& q_c, torch::Tensor& q_pe, torch::Tensor& q_quant, torch::Tensor& q_scale, torch::Tensor& k_pe, torch::Tensor& kv_c, torch::Tensor& kv_c_normed,torch::Tensor& weight, torch::Tensor& cos_sin_cache, torch::Tensor& slot_mapping, torch::Tensor& kv_cache, std::string& kv_cache_dtype_str, float kv_cache_scale, bool is_neox_style, float epsilon, double limit);
@@ -469,7 +479,11 @@ std::tuple<Tensor, Tensor> try_reduce_minmax_gfx936(const Tensor& input, bool ma
 Tensor tensor_scatter_rows(Tensor& dst, const Tensor& index, const Tensor& src);
 Tensor tensor_log(const Tensor& input, const std::optional<Tensor>& out);
 bool try_topk_k16_out(const Tensor& input, Tensor& values, Tensor& indices);
-Tensor gemm_opt(const Tensor& x,const Tensor& y, c10::optional<at::ScalarType> out_dtype);
+Tensor gemm_opt(const Tensor& x, const Tensor& y, c10::optional<at::ScalarType> out_dtype, bool reuse_weight);
+Tensor kimi_qkvg_decode_pack_weight(const Tensor& weight);
+Tensor kimi_qkvg_decode(const Tensor& input, const Tensor& packed_weight);
+Tensor kimi_kda_output_decode_pack_weight(const Tensor& weight);
+Tensor kimi_kda_output_decode(const Tensor& input, const Tensor& packed_weight);
 Tensor gemm_w4_a16(const Tensor& x,const Tensor& y,const Tensor& scale_m,const Tensor& zero_m);
 void gemm_awq_w4a16(Tensor& ret,const Tensor& x,const Tensor& y,const Tensor& scales_zeros,int num_n_warps, int num_k_warps, int n_per_warp,int k_per_warp,int splitk,bool use_marlin);
 void gemm_awq_w4a16_dequant(Tensor& ret,const Tensor& weight,const Tensor& scales_zeros,bool use_marlin);
@@ -1431,6 +1445,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rmsnorm_forward", &at::native::rmsnorm_forward, "rmsnorm forward");
   m.def("rmsnorm_backward", &at::native::rmsnorm_backward, "rmsnorm backward");
   m.def("fused_rms_norm_contiguous", &at::native::fused_rms_norm_contiguous, "fused_rms_norm_contiguous");
+  m.def("supports_kimi_attn_residual", &at::native::supports_kimi_attn_residual,
+        py::arg("prefix_sum"), py::arg("bank"), py::arg("cw"), py::arg("ow"),
+        py::arg("out"), py::arg("nvb"), py::arg("score_eps"), py::arg("out_eps"),
+        py::arg("addend") = py::none(), py::arg("prefix_out") = py::none(),
+        py::arg("write_prefix") = false);
+  m.def("kimi_attn_residual_out", &at::native::kimi_attn_residual_out,
+        py::arg("prefix_sum"), py::arg("bank"), py::arg("cw"), py::arg("ow"),
+        py::arg("out"), py::arg("nvb"), py::arg("score_eps"), py::arg("out_eps"),
+        py::arg("addend") = py::none(), py::arg("prefix_out") = py::none(),
+        py::arg("write_prefix") = false);
   m.attr("MLA_ROPE_SUPPORTED_Q_HEAD_STRIDES") = py::make_tuple(192, 256);
   m.def(
       "fused_rms_norm_rope_contiguous",
@@ -1552,7 +1576,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tensor_log", &at::native::tensor_log, "Natural logarithm with a BF16 path on gfx936");
   m.def("try_topk_k16_out", &at::native::try_topk_k16_out, "Try native Top-K into preallocated outputs");
   m.def("gemm_opt", &at::native::gemm_opt, "gemm_opt",
-        pybind11::arg("x"), pybind11::arg("weight"), pybind11::arg("out_dtype") = pybind11::none());
+        pybind11::arg("x"), pybind11::arg("weight"), pybind11::arg("out_dtype") = pybind11::none(),
+        pybind11::arg("reuse_weight") = false);
+  m.def("kimi_qkvg_decode_pack_weight", &at::native::kimi_qkvg_decode_pack_weight,
+        pybind11::arg("weight"));
+  m.def("kimi_qkvg_decode", &at::native::kimi_qkvg_decode,
+        pybind11::arg("input"), pybind11::arg("packed_weight"));
+  m.def("kimi_kda_output_decode_pack_weight", &at::native::kimi_kda_output_decode_pack_weight,
+        pybind11::arg("weight"));
+  m.def("kimi_kda_output_decode", &at::native::kimi_kda_output_decode,
+        pybind11::arg("input"), pybind11::arg("packed_weight"));
   m.def("gemm_w4_a16", &at::native::gemm_w4_a16, "gemm_w4_a16");
   m.def("gemm_awq_w4a16", &at::native::gemm_awq_w4a16, "gemm_awq_w4a16");
   m.def("gemm_awq_w4a16_dequant", &at::native::gemm_awq_w4a16_dequant, "gemm_awq_w4a16_dequant");

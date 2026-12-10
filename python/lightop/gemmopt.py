@@ -275,13 +275,18 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
             return True, output
 
 
-def gemm(a, b, out_dtype=None):
+def gemm(a, b, out_dtype=None, *, reuse_weight=False):
     """GEMM with FP32 accumulation; output defaults to the input dtype.
 
     Inputs are BF16 or FP16. Weight is [N,K] contiguous or its [K,N]
     transpose. K must be a positive multiple of 32. out_dtype may also
     be torch.float32, which stores the accumulator without BF16/FP16 rounding.
+    Set reuse_weight=True to share each packed weight load across two row
+    tiles for aligned BF16 inputs on gfx938 with 17–64 rows. Other inputs
+    keep the original schedule.
     """
+    if reuse_weight:
+        return op.gemm_opt(a, b, out_dtype, True)
     return op.gemm_opt(a, b, out_dtype)
 
 def gemm_w4a16(a,b,scale_n,zero_n):
